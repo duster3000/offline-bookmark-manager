@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Bookmark Manager</title>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      background: #f9f9f9;
+      margin: 0;
+      padding: 20px;
+      color: #333;
+    }
+
+    h1 {
+      text-align: center;
+      margin-bottom: 20px;
+      font-size: 2rem;
+    }
+
+    .container {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 20px;
+      max-width: 1200px;
+      margin: 0 auto;
+    }
+
+    .folder {
+      background: #fff;
+      border: 1px solid #ddd;
+      border-radius: 8px;
+      padding: 15px;
+      box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
+    }
+
+    .folder-title {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 1.2rem;
+      font-weight: bold;
+      color: #007bff;
+      margin-bottom: 10px;
+    }
+
+    .grid {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .link-card {
+      background: #f0f0f0;
+      padding: 10px;
+      border-radius: 6px;
+      text-align: center;
+      cursor: pointer;
+      transition: all 0.2s;
+    }
+
+    .link-card:hover {
+      background: #007bff;
+      color: white;
+    }
+
+    .link-card a {
+      text-decoration: none;
+      color: inherit;
+    }
+
+    button {
+      margin-top: 10px;
+      background: #007bff;
+      color: white;
+      border: none;
+      border-radius: 6px;
+      padding: 8px 12px;
+      cursor: pointer;
+      font-size: 0.9rem;
+    }
+
+    button:hover {
+      background: #0056b3;
+    }
+
+    .subfolder {
+      margin-left: 20px;
+      border-left: 2px solid #ddd;
+      padding-left: 10px;
+      margin-top: 10px;
+    }
+  </style>
+</head>
+<body>
+  <h1>Bookmark Manager</h1>
+
+  <!-- Import section -->
+  <div style="margin-bottom: 20px;">
+    <h3>Import Bookmarks</h3>
+    <input type="file" id="import-file" accept=".html">
+    <button onclick="importBookmarks()">Import</button>
+  </div>
+
+  <!-- New folder section -->
+  <div style="margin-bottom: 20px;">
+    <h3>Create Folder</h3>
+    <input id="folder-name" type="text" placeholder="Enter folder name">
+    <select id="parent-folder">
+      <option value="">-- Select Parent Folder --</option>
+    </select>
+    <button onclick="addFolder()">Create</button>
+  </div>
+
+  <!-- Folder display -->
+  <div class="container" id="folders"></div>
+
+  <script>
+    const bookmarks = {};
+    const foldersContainer = document.getElementById("folders");
+    const parentFolderSelect = document.getElementById("parent-folder");
+
+    // Render folders
+    function renderFolders(folderData = bookmarks, container = foldersContainer) {
+      container.innerHTML = "";
+
+      for (const folder in folderData) {
+        const folderDiv = document.createElement("div");
+        folderDiv.className = "folder";
+
+        const folderTitle = document.createElement("div");
+        folderTitle.className = "folder-title";
+        folderTitle.innerHTML = `
+          <span>${folder}</span>
+          <button onclick="deleteFolder('${folder}')">Delete</button>
+        `;
+
+        const linkGrid = document.createElement("div");
+        linkGrid.className = "grid";
+
+        folderData[folder].links.forEach((link) => {
+          const linkCard = document.createElement("div");
+          linkCard.className = "link-card";
+          linkCard.innerHTML = `<a href="${link.url}" target="_blank">${link.name}</a>`;
+          linkGrid.appendChild(linkCard);
+        });
+
+        folderDiv.appendChild(folderTitle);
+        folderDiv.appendChild(linkGrid);
+
+        // Render subfolders recursively
+        if (Object.keys(folderData[folder].subfolders).length) {
+          const subfolderContainer = document.createElement("div");
+          subfolderContainer.className = "subfolder";
+          renderFolders(folderData[folder].subfolders, subfolderContainer);
+          folderDiv.appendChild(subfolderContainer);
+        }
+
+        container.appendChild(folderDiv);
+      }
+
+      updateParentFolderDropdown();
+    }
+
+    // Add folder
+    function addFolder() {
+      const folderName = document.getElementById("folder-name").value.trim();
+      const parentFolder = document.getElementById("parent-folder").value;
+
+      if (!folderName) {
+        alert("Please enter a folder name!");
+        return;
+      }
+
+      const newFolder = { links: [], subfolders: {} };
+
+      if (parentFolder) {
+        const parent = findFolder(parentFolder, bookmarks);
+        if (parent) {
+          parent.subfolders[folderName] = newFolder;
+        }
+      } else {
+        bookmarks[folderName] = newFolder;
+      }
+
+      document.getElementById("folder-name").value = "";
+      renderFolders();
+    }
+
+    // Delete folder
+    function deleteFolder(folderName, folderData = bookmarks) {
+      if (folderData[folderName]) {
+        delete folderData[folderName];
+        renderFolders();
+      } else {
+        for (const folder in folderData) {
+          deleteFolder(folderName, folderData[folder].subfolders);
+        }
+      }
+    }
+
+    // Import bookmarks
+    function importBookmarks() {
+      const fileInput = document.getElementById("import-file");
+      const file = fileInput.files[0];
+
+      if (!file) {
+        alert("Please select a file!");
+        return;
+      }
+
+      const reader = new FileReader();
+      reader.onload = (event) => {
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(event.target.result, "text/html");
+        const folderElements = doc.querySelectorAll("H3");
+
+        folderElements.forEach((folderElement) => {
+          const folderName = folderElement.textContent.trim();
+          const links = Array.from(folderElement.nextElementSibling.querySelectorAll("A")).map((link) => ({
+            name: link.textContent.trim(),
+            url: link.href,
+          }));
+
+          bookmarks[folderName] = { links, subfolders: {} };
+        });
+
+        renderFolders();
+      };
+
+      reader.readAsText(file);
+    }
+
+    // Find folder recursively
+    function findFolder(name, folderData = bookmarks) {
+      if (folderData[name]) return folderData[name];
+
+      for (const folder in folderData) {
+        const result = findFolder(name, folderData[folder].subfolders);
+        if (result) return result;
+      }
+
+      return null;
+    }
+
+    // Update parent folder dropdown
+    function updateParentFolderDropdown() {
+      parentFolderSelect.innerHTML = `<option value="">-- Select Parent Folder --</option>`;
+
+      function addOptions(folderData, prefix = "") {
+        for (const folder in folderData) {
+          const option = document.createElement("option");
+          option.value = folder;
+          option.textContent = prefix + folder;
+          parentFolderSelect.appendChild(option);
+          addOptions(folderData[folder].subfolders, prefix + "-- ");
+        }
+      }
+
+      addOptions(bookmarks);
+    }
+
+    renderFolders();
+  </script>
+</body>
+</html>
