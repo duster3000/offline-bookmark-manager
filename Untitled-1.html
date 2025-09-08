@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Private Bookmark Manager</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.8.0/sql-wasm.js"></script>
+  <style>
+    body { font-family: sans-serif; max-width: 800px; margin: auto; padding: 1rem; }
+    input, button, textarea, select { padding: 0.5rem; margin: 0.2rem 0; width: 100%; }
+    table { width: 100%; border-collapse: collapse; margin-top: 1rem; }
+    th, td { border: 1px solid #ccc; padding: 0.5rem; text-align: left; }
+    img.favicon { width: 16px; height: 16px; vertical-align: middle; margin-right: 4px; }
+  </style>
+</head>
+<body>
+  <h1>Private Bookmark Manager</h1>
+
+  <h2>Add Bookmark</h2>
+  <input type="text" id="title" placeholder="Bookmark Title">
+  <input type="text" id="url" placeholder="Bookmark URL">
+  <input type="text" id="favicon" placeholder="Favicon URL (optional)">
+  <select id="collectionSelect" multiple></select>
+  <button onclick="addBookmark()">Add Bookmark</button>
+
+  <h2>Manage Collections</h2>
+  <input type="text" id="collectionName" placeholder="New Collection Name">
+  <button onclick="addCollection()">Add Collection</button>
+
+  <h2>Import Bookmarks</h2>
+  <textarea id="importText" rows="5" placeholder="Paste bookmarks as title|url|favicon|collection1,collection2 per line..."></textarea>
+  <button onclick="importBookmarks()">Import</button>
+  <input type="file" id="importHTML" accept="text/html" onchange="importFromHTML(event)">
+
+  <h2>Export / Import Database</h2>
+  <button onclick="exportDB()">Export as mycat.pizza</button>
+  <input type="file" id="importFile" onchange="importDB(event)">
+
+  <table>
+    <thead><tr><th>Title</th><th>URL</th><th>Favicon</th><th>Collections</th><th>Action</th></tr></thead>
+    <tbody id="bookmarkList"></tbody>
+  </table>
+
+  <script>
+    let db;
+    let SQL;
+    const loadDbByDefault = false; // Set to true to load a default database on startup
+    
+    initSqlJs({ locateFile: filename => `https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.8.0/${filename}` })
+      .then(SQLLib => {
+        SQL = SQLLib;
+        db = new SQL.Database();
+
+        db.run(`CREATE TABLE IF NOT EXISTS bookmarks (
+          bookmark_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          title TEXT NOT NULL,
+          url TEXT NOT NULL UNIQUE,
+          favicon_url TEXT
+        );`);
+
+        db.run(`CREATE TABLE IF NOT EXISTS collections (
+          collection_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL UNIQUE
+        );`);
+
+        db.run(`CREATE TABLE IF NOT EXISTS bookmark_collections (
+          bookmark_id INTEGER NOT NULL,
+          collection_id INTEGER NOT NULL,
+          PRIMARY KEY (bookmark_id, collection_id),
+          FOREIGN KEY (bookmark_id) REFERENCES bookmarks (bookmark_id) ON DELETE CASCADE,
+          FOREIGN KEY (collection_id) REFERENCES collections (collection_id) ON DELETE CASCADE
+        );`);
+
+        refreshCollections();
+        refreshBookmarks();
+      });
+
+    function addCollection() {
+      const name = document.getElementById("collectionName").value.trim();
+      if (!name) return;
+      try {
+        db.run("INSERT INTO collections (name) VALUES (?);", [name]);
+      } catch {}
+      document.getElementById("collectionName").value = "";
+      refreshCollections();
+    }
+
+    function addBookmark() {
+      const title = document.getElementById("title").value.trim();
+      const url = document.getElementById("url").value.trim();
+      const favicon = document.getElementById("favicon").value.trim();
+      const collectionSelect = document.getElementById("collectionSelect");
+      if (!title || !url) return;
+
+      try {
+        db.run("INSERT INTO bookmarks (title, url, favicon_url) VALUES (?, ?, ?);", [title, url, favicon]);
+        const bookmarkId = db.exec("SELECT last_insert_rowid();")[0].values[0][0];
+        for (const option of collectionSelect.selectedOptions) {
+          db.run("INSERT OR IGNORE INTO bookmark_collections (bookmark_id, collection_id) VALUES (?, ?);", [bookmarkId, option.value]);
+        }
+      } catch {}
+
+      document.getElementById("title").value = "";
+      document.getElementById("url").value = "";
+      document.getElementById("favicon").value = "";
+      collectionSelect.selectedIndex = -1;
+      refreshBookmarks();
+    }
+
+    function importBookmarks() {
+      const text = document.getElementById("importText").value.trim();
+      if (!text) return;
+      const lines = text.split("\n");
+      db.run("BEGIN;");
+      for (const line of lines) {
+        const parts = line.split("|");
+        if (parts.length >= 2) {
+          const title = parts[0].trim();
+          const url = parts[1].trim();
+          const favicon = parts[2] ? parts[2].trim() : "";
+          const collections = parts[3] ? parts[3].split(",").map(c => c.trim()) : [];
+
+          if (title && url) {
+            try {
+              db.run("INSERT INTO bookmarks (title, url, favicon_url) VALUES (?, ?, ?);", [title, url, favicon]);
+              const bookmarkId = db.exec("SELECT last_insert_rowid();")[0].values[0][0];
+              for (const cname of collections) {
+                if (!cname) continue;
+                try { db.run("INSERT INTO collections (name) VALUES (?);", [cname]); } catch {}
+                const stmt = db.prepare("SELECT collection_id FROM collections WHERE name = ?;");
+                stmt.bind([cname]);
+                if (stmt.step()) {
+                  const collectionId = stmt.get()[0];
+                  db.run("INSERT OR IGNORE INTO bookmark_collections (bookmark_id, collection_id) VALUES (?, ?);", [bookmarkId, collectionId]);
+                }
+                stmt.free();
+              }
+            } catch {}
+          }
+        }
+      }
+      db.run("COMMIT;");
+      document.getElementById("importText").value = "";
+      refreshCollections();
+      refreshBookmarks();
+    }
+
+    function importFromHTML(event) {
+      const file = event.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = function(e) {
+        const html = e.target.result;
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(html, "text/html");
+        const links = doc.querySelectorAll("a");
+        db.run("BEGIN;");
+        links.forEach(link => {
+          const url = link.getAttribute("href");
+          const title = link.textContent.trim();
+          if (url && title) {
+            try {
+              db.run("INSERT INTO bookmarks (title, url, favicon_url) VALUES (?, ?, ?);", [title, url, ""]);
+            } catch {}
+          }
+        });
+        db.run("COMMIT;");
+        refreshBookmarks();
+      };
+      reader.readAsText(file);
+    }
+
+    function deleteBookmark(id) {
+      db.run("DELETE FROM bookmarks WHERE bookmark_id = ?;", [id]);
+      refreshBookmarks();
+    }
+
+    function refreshCollections() {
+      const select = document.getElementById("collectionSelect");
+      select.innerHTML = "";
+      const stmt = db.prepare("SELECT collection_id, name FROM collections ORDER BY name ASC;");
+      while (stmt.step()) {
+        const [id, name] = stmt.get();
+        const option = document.createElement("option");
+        option.value = id;
+        option.textContent = name;
+        select.appendChild(option);
+      }
+      stmt.free();
+    }
+
+    function refreshBookmarks() {
+      const tbody = document.getElementById("bookmarkList");
+      tbody.innerHTML = "";
+      const stmt = db.prepare(`SELECT b.bookmark_id, b.title, b.url, b.favicon_url,
+        GROUP_CONCAT(c.name, ', ') as collections
+        FROM bookmarks b
+        LEFT JOIN bookmark_collections bc ON b.bookmark_id = bc.bookmark_id
+        LEFT JOIN collections c ON bc.collection_id = c.collection_id
+        GROUP BY b.bookmark_id
+        ORDER BY b.bookmark_id DESC;`);
+      while (stmt.step()) {
+        const [id, title, url, favicon, collections] = stmt.get();
+        const tr = document.createElement("tr");
+        const faviconHtml = favicon ? `<img class="favicon" src="${favicon}" alt="">` : "";
+        tr.innerHTML = `<td>${title}</td><td><a href="${url}" target="_blank">${url}</a></td><td>${faviconHtml}</td><td>${collections || ''}</td><td><button onclick="deleteBookmark(${id})">Delete</button></td>`;
+        tbody.appendChild(tr);
+      }
+      stmt.free();
+    }
+
+    function exportDB() {
+      const data = db.export();
+      const blob = new Blob([data], { type: "application/octet-stream" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "mycat.pizza";
+      a.click();
+    }
+
+    function importDB(event) {
+      const file = event.target.files[0];
+      const reader = new FileReader();
+      reader.onload = function(e) {
+        const uInt8Array = new Uint8Array(e.target.result);
+        db = new SQL.Database(uInt8Array);
+        refreshCollections();
+        refreshBookmarks();
+      };
+      reader.readAsArrayBuffer(file);
+    }
+  </script>
+</body>
+</html>

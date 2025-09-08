@@ -1,0 +1,545 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <title>Private Bookmark Manager</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.8.0/sql-wasm.js"></script>
+    <style>
+      body { font-family: sans-serif; max-width: 800px; margin: auto; padding: 1rem; }
+      input,  textarea, select { padding: 0.5rem; margin: 0.2rem 0; width: 100%; }
+      table { width: 100%; border-collapse: collapse; margin-top: 1rem; }
+      th, td { border: 1px solid #ccc; padding: 0.5rem; text-align: left; }
+      img.favicon { width: 16px; height: 16px; vertical-align: middle; margin-right: 4px; }
+    </style>
+  </head>
+  <body class="p-4">
+    <h1>Private Bookmark Manager</h1>
+
+    <h2>Add Bookmark</h2>
+    <input type="text" id="title" placeholder="Bookmark Title">
+    <input type="text" id="url" placeholder="Bookmark URL">
+    <input type="text" id="favicon" placeholder="Favicon URL (optional)">
+    <label for="collectionSelect">Select Collections (hold Ctrl/Cmd to select multiple):</label>
+    <select id="collectionSelect" multiple></select>
+      
+    <button onclick="addBookmark()">Add Bookmark</button>
+
+    <h2>Manage Collections</h2>
+    <input type="text" id="collectionName" placeholder="New Collection Name">
+    <button onclick="addCollection()">Add Collection</button>
+
+    <h2>Import Bookmarks</h2>  
+    <input type="file" id="importHTML" accept="text/html" onchange="importFromHTML(event)">
+    <button onclick="importBookmarksFromHTML(event)">Import</button>
+    <h2>Import Database</h2>
+    <button onclick="loadDbFromFile()">📂 Open my db</button>
+    <h2>Export Database</h2>
+    <button onclick="exportDB()">Export as mycat.pizza</button>
+    
+    <h2>Collections</h2>
+    <div id="collectionsContainer"></div>
+
+    <h2>Bookmarks</h2>
+    <table class="table table-bordered align-middle">
+      <thead><tr><th>Title</th><th>URL</th><th>Favicon</th><th>Collections</th><th>Action</th></tr></thead>
+      <tbody id="bookmarkList"></tbody>
+    </table>
+    <div class="modal fade" id="changeCollectionsModal" tabindex="-1" aria-labelledby="changeCollectionsModalLabel" aria-hidden="true">
+      <div class="modal-dialog">
+        <div class="modal-content">
+          <div class="modal-header">
+            <h5 class="modal-title" id="changeCollectionsModalLabel">Change Collections</h5>
+            <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+          </div>
+          <div class="modal-body">
+            <form id="changeCollectionsForm">
+              <input type="hidden" id="bookmarkId">
+              <label for="collectionsSelect" class="form-label">Select collections</label>
+              <select id="collectionsSelect" class="form-select" multiple>
+                <!-- Dynamisch gevuld -->
+              </select>
+            </form>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+            <button type="button" class="btn btn-primary" id="updateCollectionsBtn">Update</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js"></script>
+    <script>
+      let db;
+      let SQL;
+      let fileHandle = null;
+      let writableStream;
+      const initDbByDefault = false; // Set to true to load a default database on startup
+
+      async function initSql() {
+        SQL = await initSqlJs({
+          locateFile: filename => `https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.8.0/${filename}`
+        });
+        if (db == undefined) {
+          db = new SQL.Database();
+        }
+
+          db.run(`CREATE TABLE IF NOT EXISTS bookmarks (
+            bookmark_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            url TEXT NOT NULL UNIQUE,
+            favicon_url TEXT
+          );`);
+
+          db.run(`CREATE TABLE IF NOT EXISTS collections (
+            collection_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE
+          );`);
+
+          db.run(`CREATE TABLE IF NOT EXISTS bookmark_collections (
+            bookmark_id INTEGER NOT NULL,
+            collection_id INTEGER NOT NULL,
+            PRIMARY KEY (bookmark_id, collection_id),
+            FOREIGN KEY (bookmark_id) REFERENCES bookmarks (bookmark_id) ON DELETE CASCADE,
+            FOREIGN KEY (collection_id) REFERENCES collections (collection_id) ON DELETE CASCADE
+          );`);
+
+          refreshCollections();
+          refreshBookmarks();
+          renderCollections();
+      }
+      // Schrijf direct wijzigingen naar bestand
+      async function saveMycatPizza() {
+        if (!fileHandle) {
+          console.error("No file handle available. Open mycat.pizza first!");
+          return;
+        }
+        const data = db.export();
+        const blob = new Blob([data], { type: "application/octet-stream" });
+        
+        writableStream = await fileHandle.createWritable();
+        await writableStream.write(blob);
+        await writableStream.close();
+        console.log("mycat.pizza saved!");
+      }
+
+      async function addCollection() {
+        const name = document.getElementById("collectionName").value.trim();
+        if (!name) return;
+        try { db.run("INSERT OR IGNORE INTO collections (name) VALUES (?);", [name]); } catch {}
+        document.getElementById("collectionName").value = "";
+        refreshCollections();
+        renderCollections();
+        await saveMycatPizza();
+      }
+
+      async function addBookmark() {
+        const title = document.getElementById("title").value.trim();
+        const url = document.getElementById("url").value.trim();
+        const favicon = document.getElementById("favicon").value.trim();
+        const collectionSelect = document.getElementById("collectionSelect");
+        if (!title || !url) return;
+
+        try {
+          db.run("INSERT OR IGNORE INTO bookmarks (title, url, favicon_url) VALUES (?, ?, ?);", [title, url, favicon]);
+          const bookmarkId = db.exec("SELECT last_insert_rowid();")[0].values[0][0];
+          for (const option of collectionSelect.selectedOptions) {
+            db.run("INSERT OR IGNORE INTO bookmark_collections (bookmark_id, collection_id) VALUES (?, ?);", [bookmarkId, option.value]);
+          }
+        } catch {}
+
+        document.getElementById("title").value = "";
+        document.getElementById("url").value = "";
+        document.getElementById("favicon").value = "";
+        collectionSelect.selectedIndex = -1;
+        refreshBookmarks();
+        renderCollections();
+        await saveMycatPizza();
+      }
+
+      async function importBookmarks() { // tekstformaat
+        const text = document.getElementById("importText").value.trim();
+        if (!text) return;
+        const lines = text.split("\n");
+        db.run("BEGIN;");
+        for (const line of lines) {
+          const parts = line.split("|");
+          if (parts.length >= 2) {
+            const title = parts[0].trim();
+            const url = parts[1].trim();
+            const favicon = parts[2] ? parts[2].trim() : "";
+            const collections = parts[3] ? parts[3].split(",").map(c => c.trim()) : [];
+
+            if (title && url) {
+              try {
+                db.run("INSERT OR IGNORE INTO bookmarks (title, url, favicon_url) VALUES (?, ?, ?);", [title, url, favicon]);
+                const bookmarkId = db.exec("SELECT last_insert_rowid();")[0].values[0][0];
+                for (const cname of collections) {
+                  if (!cname) continue;
+                  try { db.run("INSERT OR IGNORE INTO collections (name) VALUES (?);", [cname]); } catch {}
+                  const stmt = db.prepare("SELECT collection_id FROM collections WHERE name = ?;");
+                  stmt.bind([cname]);
+                  if (stmt.step()) {
+                    const collectionId = stmt.get()[0];
+                    db.run("INSERT OR IGNORE INTO bookmark_collections (bookmark_id, collection_id) VALUES (?, ?);", [bookmarkId, collectionId]);
+                  }
+                  stmt.free();
+                }
+              } catch {}
+            }
+          }
+        }
+        db.run("COMMIT;");
+        document.getElementById("importText").value = "";
+        refreshCollections();
+        refreshBookmarks();
+        renderCollections();
+        await saveMycatPizza();
+      }
+
+      async function importFromHTML(event) {
+        const file = event.target.files[0];
+        if (!file) return;
+        const text = await file.text();
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(text, "text/html");
+        async function processDL(dl, parents = []) {
+          const dts = dl.querySelectorAll(":scope > dt");
+          for (const dt of dts) {
+            const h3 = dt.querySelector("h3");
+            if (h3) {
+              const newParents = [...parents, h3.textContent.trim()];
+              const nestedDL = dt.querySelector("dl");
+              if (nestedDL) await processDL(nestedDL, newParents);
+            }
+            const a = dt.querySelector("a");
+            if (a) {
+              const title = a.textContent.trim();
+              const url = a.getAttribute("href");
+              const faviconData = a.getAttribute("icon") || "";
+
+              const collection = parents.length > 0 ? parents[parents.length - 1] : "Unsorted";
+              db.run("INSERT OR IGNORE INTO collections(name) VALUES (?);", [collection]);
+              const stmt = db.prepare("SELECT collection_id FROM collections WHERE name = ?");
+              stmt.bind([collection]);
+              let colId;
+              if (stmt.step()) {
+                colId = stmt.get()[0];
+              }
+              stmt.free();
+
+              db.run("INSERT OR IGNORE INTO bookmarks(title, url, favicon_url) VALUES (?, ?, ?);", [title, url, faviconData]);
+              const bmId = db.exec("SELECT bookmark_id FROM bookmarks WHERE url = ?", [url])[0].values[0][0];
+
+              db.run("INSERT OR IGNORE INTO bookmark_collections(bookmark_id, collection_id) VALUES (?, ?);", [bmId, colId]);
+            }
+          }
+        }
+
+        const rootDL = doc.querySelector("dl");
+        if (rootDL) await processDL(rootDL, []);
+        refreshCollections();
+        refreshBookmarks();
+        renderCollections();
+        alert("✅ HTML bookmarks imported!");
+        await saveMycatPizza();
+      }
+
+      async function deleteBookmark(id) {
+        db.run("DELETE FROM bookmarks WHERE bookmark_id = ?;", [id]);
+        refreshBookmarks();
+        renderCollections();
+        await saveMycatPizza();
+      }
+
+      async function deleteCollection(collectionId) {
+        if (!confirm("Are you sure you want to delete this collection?")) return;
+
+        // Eerst relaties verwijderen
+        db.run("DELETE FROM bookmark_collections WHERE collection_id = ?", [collectionId]);
+
+        // Daarna collectie zelf
+        db.run("DELETE FROM collections WHERE collection_id = ?", [collectionId]);
+
+        // UI verversen
+        renderCollections();
+        refreshBookmarks();
+        await saveMycatPizza();
+      }
+      async function exportDB() {
+        const data = db.export();
+        const blob = new Blob([data], { type: "application/octet-stream" });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = "mycat.pizza";
+        a.click();
+        //saveDbToIndexedDB();
+      }
+
+      function saveDbToIndexedDB() {
+        const data = db.export(); // Uint8Array
+        const request = indexedDB.open("MyCatPizzaDB", 1);
+
+        request.onupgradeneeded = function(event) {
+          const dbIDB = event.target.result;
+          dbIDB.createObjectStore("db", { keyPath: "id" });
+        };
+
+        request.onsuccess = function(event) {
+          const dbIDB = event.target.result;
+          const tx = dbIDB.transaction("db", "readwrite");
+          const store = tx.objectStore("db");
+          store.put({ id: "main", data });
+          tx.oncomplete = () => console.log("DB saved to IndexedDB!");
+        };
+      }
+
+      function refreshCollections() {
+        const select = document.getElementById("collectionSelect");
+        select.innerHTML = "";
+        const stmt = db.prepare("SELECT collection_id, name FROM collections ORDER BY name ASC;");
+        while (stmt.step()) {
+          const [id, name] = stmt.get();
+          const option = document.createElement("option");
+          option.value = id;
+          option.textContent = name;
+          select.appendChild(option);
+        }
+        stmt.free();
+      }
+
+      function refreshBookmarks() {
+        const tbody = document.getElementById("bookmarkList");
+        tbody.innerHTML = "";
+        const stmt = db.prepare(`SELECT b.bookmark_id, b.title, b.url, b.favicon_url,
+          GROUP_CONCAT(c.name, ', ') as collections
+          FROM bookmarks b
+          LEFT JOIN bookmark_collections bc ON b.bookmark_id = bc.bookmark_id
+          LEFT JOIN collections c ON bc.collection_id = c.collection_id
+          GROUP BY b.bookmark_id
+          ORDER BY b.bookmark_id DESC;`);
+        while (stmt.step()) {
+          const [id, title, url, favicon, collections] = stmt.get();
+          const tr = document.createElement("tr");
+
+          const faviconHtml = favicon ? `<img class="favicon" src="${favicon}" alt="">` : "";
+
+          // Maak select voor collections binnen de loop
+          const select = document.createElement("select");
+          select.multiple = true;
+          select.dataset.bid = id;
+
+          const colStmt = db.prepare("SELECT collection_id, name FROM collections ORDER BY name ASC;");
+          
+
+          tr.innerHTML = `
+            <td>${title}</td>
+            <td><a href="${url}" target="_blank">${url}</a></td>
+            <td>${faviconHtml}</td>
+          `;
+          
+          const collectionsTd = document.createElement("td");
+          collectionsTd.textContent = collections || '';
+
+          const changeBtn = document.createElement("button");
+          changeBtn.textContent = "Change";
+          changeBtn.addEventListener("click", () => openChangeCollectionsModal(id, collections ? collections.split(", ") : []));
+          collectionsTd.appendChild(changeBtn);
+
+          tr.appendChild(collectionsTd);
+          tr.innerHTML += `<td><button onclick="deleteBookmark(${id})">Delete</button></td>`;
+          tbody.appendChild(tr);
+        }
+        stmt.free();
+      }
+
+      function renderCollections() {
+        const container = document.getElementById("collectionsContainer");
+        container.innerHTML = "";
+
+        // Get all collections
+        const stmt = db.prepare("SELECT collection_id, name FROM collections ORDER BY name ASC;");
+        while (stmt.step()) {
+          const [colId, colName] = stmt.get();
+
+          // Create collection header
+          const colHeader = document.createElement("tr");
+          colHeader.style.cursor = "pointer";
+          colHeader.style.fontWeight = "bold";
+          colHeader.style.marginTop = "1rem";
+          colHeader.innerHTML = `
+            <td>${colName}</td>
+            <td>
+              <button onclick="deleteCollection(${colId})">Delete</button>
+            </td>
+          `;
+
+          // Container for bookmarks
+          const bookmarkListDiv = document.createElement("div");
+          bookmarkListDiv.style.display = "none"; // collapsed by default
+          bookmarkListDiv.style.marginLeft = "1rem";
+
+          // Click toggles collapse
+          colHeader.addEventListener("click", () => {
+            bookmarkListDiv.style.display = bookmarkListDiv.style.display === "none" ? "block" : "none";
+          });
+
+          // Get bookmarks for this collection
+          const bmStmt = db.prepare(`SELECT b.title, b.url, b.favicon_url 
+                                    FROM bookmarks b
+                                    JOIN bookmark_collections bc ON b.bookmark_id = bc.bookmark_id
+                                    WHERE bc.collection_id = ?
+                                    ORDER BY b.bookmark_id DESC;`);
+          bmStmt.bind([colId]);
+
+          while (bmStmt.step()) {
+            const [title, url, favicon] = bmStmt.get();
+            const div = document.createElement("div");
+            const a = document.createElement("a");
+            a.href = url;
+            a.target = "_blank";
+            a.style.display = "block";
+            a.style.marginBottom = "0.3rem";
+
+            if (favicon) {
+              const img = document.createElement("img");
+              img.src = favicon;
+              img.className = "favicon";
+              a.appendChild(img);
+            }
+
+            const textNode = document.createTextNode(title);
+            a.appendChild(textNode);
+            div.appendChild(a);
+            bookmarkListDiv.appendChild(div);
+          }
+          bmStmt.free();
+
+          container.appendChild(colHeader);
+          container.appendChild(bookmarkListDiv);
+        }
+        stmt.free();
+      }
+
+      async function loadDbFromFile() {
+        try {
+          // Laat gebruiker een .pizza bestand kiezen
+          [fileHandle] = await window.showOpenFilePicker({
+            types: [
+              {
+                description: 'MyCat Pizza Database',
+                accept: { 'application/octet-stream': ['.pizza'] }
+              }
+            ]
+          });
+
+          // Lees bestand in
+          const file = await fileHandle.getFile();
+          const arrayBuffer = await file.arrayBuffer();
+
+          // Open SQLite DB uit bestand
+          db = new SQL.Database(new Uint8Array(arrayBuffer));
+
+          // Render UI
+          refreshCollections();
+          refreshBookmarks();
+          renderCollections();
+
+          console.log("mycat.pizza loaded!");
+
+        } catch (err) {
+          console.error("❌ Kon mycat.pizza niet openen:", err);
+        }
+      }
+      async function updateBookmarkCollections(bookmarkId) {
+        const select = document.querySelector(`select[data-bid='${bookmarkId}']`);
+        const selectedCollections = Array.from(select.selectedOptions).map(opt => opt.value);
+
+        // Verwijder oude relaties
+        db.run("DELETE FROM bookmark_collections WHERE bookmark_id = ?", [bookmarkId]);
+
+        // Voeg nieuwe toe
+        for (const colId of selectedCollections) {
+          db.run("INSERT OR IGNORE INTO bookmark_collections(bookmark_id, collection_id) VALUES (?, ?)", [bookmarkId, colId]);
+        }
+
+        refreshBookmarks();
+        renderCollections();
+        await saveMycatPizza();
+      }
+
+      function loadDbFromIndexedDB() {
+        const request = indexedDB.open("MyCatPizzaDB", 1);
+
+        request.onsuccess = function(event) {
+          const dbIDB = event.target.result;
+          const tx = dbIDB.transaction("db", "readonly");
+          const store = tx.objectStore("db");
+          const getRequest = store.get("main");
+
+          getRequest.onsuccess = function() {
+            if (getRequest.result) {
+              const uInt8Array = new Uint8Array(getRequest.result.data);
+              db = new SQL.Database(uInt8Array);
+              refreshCollections();
+              refreshBookmarks();
+              renderCollections();
+              console.log("DB loaded from IndexedDB!");
+            } else {
+              console.log("No existing DB in IndexedDB, starting fresh.");
+            }
+          };
+        };
+      }
+      async function openChangeCollectionsModal(bookmarkId, currentCollections) {
+        const res = db.exec("SELECT collection_id, name FROM collections ORDER BY name ASC;");
+        const allCollections = res[0].values.map(row => ({ id: row[0], name: row[1] })); // Alleen namen
+        document.getElementById("bookmarkId").value = bookmarkId;
+        const select = document.getElementById("collectionsSelect");
+        select.innerHTML = "";
+
+        allCollections.forEach(col => {
+          const option = document.createElement("option");
+          option.value = col.id;
+          option.textContent = col.name;
+          if (currentCollections.includes(col.name)) {
+            option.selected = true;
+          }
+          select.appendChild(option);
+        });
+
+        const modal = new bootstrap.Modal(document.getElementById("changeCollectionsModal"));
+        modal.show();
+      }
+
+      document.getElementById("updateCollectionsBtn").addEventListener("click", async () => {
+        const bookmarkId = document.getElementById("bookmarkId").value;
+        const selected = Array.from(document.getElementById("collectionsSelect").selectedOptions).map(o => o.value);
+
+        // update in tabel
+        db.run("DELETE FROM bookmark_collections WHERE bookmark_id = ?", [bookmarkId]);
+        for (const colId of selected) {
+          db.run("INSERT OR IGNORE INTO bookmark_collections(bookmark_id, collection_id) VALUES (?, ?)", [bookmarkId, colId]);
+        }
+        refreshBookmarks();
+        renderCollections();
+        await saveMycatPizza();
+
+        // sluit modal
+        bootstrap.Modal.getInstance(document.getElementById("changeCollectionsModal")).hide();
+      });
+
+      window.onbeforeunload = async () => {
+        if (fileHandle) await saveMycatPizza();
+      };
+
+      window.addEventListener("load", async () => {
+        await initSql();
+      });
+      
+     // if (initDbByDefault) {
+        //loadDbFromIndexedDB();
+      //}
+    </script>
+  </body>
+</html>
