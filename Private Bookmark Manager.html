@@ -3,18 +3,51 @@
   <head>
     <meta charset="UTF-8">
     <title>Private Bookmark Manager</title>
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.8.0/sql-wasm.js"></script>
+    <link href="vendor/bootstrap.min.css" rel="stylesheet">
+    <script src="vendor/sql-asm.js"></script>
     <style>
       body { font-family: sans-serif; max-width: 800px; margin: auto; padding: 1rem; }
       input,  textarea, select { padding: 0.5rem; margin: 0.2rem 0; width: 100%; }
+      input[type="file"] { width: calc(100% - 1rem); padding: 0.5rem 0; }
+      button {  margin: 0.2rem 0; margin-left: 0;  }
+      h2 { margin-top: 2rem; }
+      #encryptionGate { position: fixed; inset: 0; z-index: 2000; display: grid; place-items: center; padding: 1rem; background: #fff; }
+      #encryptionGate[hidden] { display: none; }
+      #encryptionGate section { width: min(100%, 32rem); }
       table { width: 100%; border-collapse: collapse; margin-top: 1rem; }
+      #collectionsContainer tr:hover { background-color: #f0f0f0; }
+      #collectionsContainer { margin-top: 1rem; }
       th, td { border: 1px solid #ccc; padding: 0.5rem; text-align: left; }
       img.favicon { width: 16px; height: 16px; vertical-align: middle; margin-right: 4px; }
     </style>
   </head>
-  <body class="p-4">
+  <body>
     <h1>Private Bookmark Manager</h1>
+
+    <div id="encryptionGate" role="dialog" aria-modal="true" aria-labelledby="encryptionTitle">
+      <section>
+        <h2 id="encryptionTitle">Open a database</h2>
+        <p id="encryptionMessage">Choose a database file to continue. Password options will appear only when needed.</p>
+        <div id="passwordEntry" hidden>
+          <label for="encryptionPassword">Password</label>
+          <input type="password" id="encryptionPassword" autocomplete="new-password">
+          <div id="passwordConfirmation">
+            <label for="encryptionPasswordConfirm">Confirm password</label>
+            <input type="password" id="encryptionPasswordConfirm" autocomplete="new-password">
+          </div>
+        </div>
+        <label for="databaseFilenameSetup">Database filename (including extension)</label>
+        <input type="text" id="databaseFilenameSetup" placeholder="bookmarks.db" autocomplete="off" oninput="updateDatabaseFilename(this.value)">
+        <p id="encryptionError" role="alert"></p>
+        <button id="encryptionSubmit" onclick="submitEncryptionPassword()" hidden>Set password</button>
+        <button id="openDatabaseButton" onclick="loadDbFromFile()">Open database</button>
+      </section>
+    </div>
+
+    <main id="bookmarkApp" inert>
+    <input type="file" id="databaseFile" hidden onchange="loadDbFromInput(event)">
+    <h2>Import Bookmarks</h2>
+    <input type="file" id="importHTML" accept="text/html" onchange="importFromHTML(event)">
 
     <h2>Add Bookmark</h2>
     <input type="text" id="title" placeholder="Bookmark Title">
@@ -28,23 +61,19 @@
     <h2>Manage Collections</h2>
     <input type="text" id="collectionName" placeholder="New Collection Name">
     <button onclick="addCollection()">Add Collection</button>
+    <div class="" id="collectionsContainer"></div>
 
-    <h2>Import Bookmarks</h2>  
-    <input type="file" id="importHTML" accept="text/html" onchange="importFromHTML(event)">
-    <button onclick="importBookmarksFromHTML(event)">Import</button>
-    <h2>Import Database</h2>
-    <button onclick="loadDbFromFile()">📂 Open my db</button>
     <h2>Export Database</h2>
-    <button onclick="exportDB()">Export as mycat.pizza</button>
+    <label for="databaseFilename">Database filename (including extension)</label>
+    <input type="text" id="databaseFilename" placeholder="bookmarks.db" autocomplete="off" oninput="updateDatabaseFilename(this.value)">
+    <button onclick="exportDB()">Export Database</button>
     
-    <h2>Collections</h2>
-    <div id="collectionsContainer"></div>
-
     <h2>Bookmarks</h2>
     <table class="table table-bordered align-middle">
       <thead><tr><th>Title</th><th>URL</th><th>Favicon</th><th>Collections</th><th>Action</th></tr></thead>
       <tbody id="bookmarkList"></tbody>
     </table>
+
     <div class="modal fade" id="changeCollectionsModal" tabindex="-1" aria-labelledby="changeCollectionsModalLabel" aria-hidden="true">
       <div class="modal-dialog">
         <div class="modal-content">
@@ -68,59 +97,205 @@
         </div>
       </div>
     </div>
-    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js"></script>
+    </main>
+    <script src="vendor/bootstrap.bundle.min.js"></script>
     <script>
       let db;
       let SQL;
       let fileHandle = null;
       let writableStream;
-      const initDbByDefault = false; // Set to true to load a default database on startup
+      let sqlInitialization;
+      let encryptionKey = null;
+      let encryptionSalt = null;
+      let pendingDatabase = null;
+      const encryptionMagic = new TextEncoder().encode("OBMENC01");
+      const encryptionSaltLength = 16;
+      const encryptionIvLength = 12;
 
       async function initSql() {
-        SQL = await initSqlJs({
-          locateFile: filename => `https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.8.0/${filename}`
-        });
-        if (db == undefined) {
-          db = new SQL.Database();
-        }
+        if (!sqlInitialization) {
+          sqlInitialization = (async () => {
+            if (typeof initSqlJs !== "function") {
+              throw new Error("SQL.js did not load. Check your internet connection and reload the page.");
+            }
+            SQL = await initSqlJs();
+            if (!SQL || typeof SQL.Database !== "function") {
+              throw new Error("SQL.js initialized without a database constructor.");
+            }
+            if (db == undefined) {
+              db = new SQL.Database();
+            }
 
-          db.run(`CREATE TABLE IF NOT EXISTS bookmarks (
+            createSchema(db);
+          })();
+        }
+        return sqlInitialization;
+      }
+
+      function createSchema(database) {
+        database.run(`CREATE TABLE IF NOT EXISTS bookmarks (
             bookmark_id INTEGER PRIMARY KEY AUTOINCREMENT,
             title TEXT NOT NULL,
             url TEXT NOT NULL UNIQUE,
             favicon_url TEXT
           );`);
 
-          db.run(`CREATE TABLE IF NOT EXISTS collections (
+        database.run(`CREATE TABLE IF NOT EXISTS collections (
             collection_id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT NOT NULL UNIQUE
           );`);
 
-          db.run(`CREATE TABLE IF NOT EXISTS bookmark_collections (
+        database.run(`CREATE TABLE IF NOT EXISTS bookmark_collections (
             bookmark_id INTEGER NOT NULL,
             collection_id INTEGER NOT NULL,
             PRIMARY KEY (bookmark_id, collection_id),
             FOREIGN KEY (bookmark_id) REFERENCES bookmarks (bookmark_id) ON DELETE CASCADE,
             FOREIGN KEY (collection_id) REFERENCES collections (collection_id) ON DELETE CASCADE
           );`);
-
-          refreshCollections();
-          refreshBookmarks();
-          renderCollections();
       }
-      // Schrijf direct wijzigingen naar bestand
-      async function saveMycatPizza() {
-        if (!fileHandle) {
-          console.error("No file handle available. Open mycat.pizza first!");
+
+      function setEncryptionMode(mode, message) {
+        const isSetup = mode === "setup";
+        document.getElementById("encryptionTitle").textContent = isSetup ? "Set a database password" : "Unlock database";
+        document.getElementById("encryptionMessage").textContent = message || (isSetup
+          ? "Choose a password of at least 12 characters. It encrypts database exports and saved files; it cannot be recovered if forgotten."
+          : "Enter the password used to encrypt this database.");
+        document.getElementById("passwordConfirmation").hidden = !isSetup;
+        document.getElementById("passwordEntry").hidden = false;
+        document.getElementById("encryptionPassword").autocomplete = isSetup ? "new-password" : "current-password";
+        document.getElementById("encryptionSubmit").textContent = isSetup ? "Set password" : "Unlock";
+        document.getElementById("encryptionSubmit").hidden = false;
+        document.getElementById("openDatabaseButton").hidden = true;
+        document.getElementById("encryptionError").textContent = "";
+        document.getElementById("encryptionGate").hidden = false;
+        document.getElementById("bookmarkApp").inert = true;
+        document.getElementById("encryptionPassword").value = "";
+        document.getElementById("encryptionPasswordConfirm").value = "";
+        document.getElementById("encryptionPassword").focus();
+      }
+
+      function showApplication() {
+        document.getElementById("encryptionGate").hidden = true;
+        document.getElementById("bookmarkApp").inert = false;
+        document.getElementById("encryptionPassword").value = "";
+        document.getElementById("encryptionPasswordConfirm").value = "";
+        refreshCollections();
+        refreshBookmarks();
+        renderCollections();
+      }
+
+      async function deriveEncryptionKey(password, salt) {
+        const material = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveKey"]);
+        return crypto.subtle.deriveKey(
+          { name: "PBKDF2", salt, iterations: 310000, hash: "SHA-256" },
+          material,
+          { name: "AES-GCM", length: 256 },
+          false,
+          ["encrypt", "decrypt"]
+        );
+      }
+
+      async function submitEncryptionPassword() {
+        const password = document.getElementById("encryptionPassword").value;
+        const isSetup = !document.getElementById("passwordConfirmation").hidden;
+        const error = document.getElementById("encryptionError");
+        const submitButton = document.getElementById("encryptionSubmit");
+        if (!window.crypto || !window.crypto.subtle) {
+          error.textContent = "This browser does not support the encryption required by this app.";
           return;
         }
-        const data = db.export();
+
+        submitButton.disabled = true;
+        try {
+          await initSql();
+          if (isSetup) {
+            if (password.length < 12) {
+              error.textContent = "Use a password of at least 12 characters.";
+              submitButton.disabled = false;
+              return;
+            }
+            if (password !== document.getElementById("encryptionPasswordConfirm").value) {
+              error.textContent = "The passwords do not match.";
+              submitButton.disabled = false;
+              return;
+            }
+            const salt = crypto.getRandomValues(new Uint8Array(encryptionSaltLength));
+            const key = await deriveEncryptionKey(password, salt);
+            let loadedDatabase = null;
+            if (pendingDatabase) {
+              loadedDatabase = new SQL.Database(pendingDatabase);
+              createSchema(loadedDatabase);
+            }
+            encryptionSalt = salt;
+            encryptionKey = key;
+            if (loadedDatabase) db = loadedDatabase;
+            pendingDatabase = null;
+            showApplication();
+            try {
+              await saveDatabaseFile();
+            } catch (err) {
+              alert(`Password set, but the database could not be saved: ${err.message}`);
+            }
+            return;
+          }
+
+          if (!pendingDatabase) {
+            error.textContent = "Choose a database file to unlock.";
+            return;
+          }
+          const bytes = pendingDatabase;
+          const saltStart = encryptionMagic.length;
+          const ivStart = saltStart + encryptionSaltLength;
+          const ciphertextStart = ivStart + encryptionIvLength;
+          const salt = bytes.slice(saltStart, ivStart);
+          const iv = bytes.slice(ivStart, ciphertextStart);
+          const key = await deriveEncryptionKey(password, salt);
+          const plaintext = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, bytes.slice(ciphertextStart));
+          const loadedDatabase = new SQL.Database(new Uint8Array(plaintext));
+          createSchema(loadedDatabase);
+          db = loadedDatabase;
+          encryptionKey = key;
+          encryptionSalt = salt;
+          pendingDatabase = null;
+          showApplication();
+        } catch (err) {
+          error.textContent = isSetup
+            ? `Could not open this database: ${err.message}`
+            : "Incorrect password or damaged database. Check the password and try again.";
+        } finally {
+          submitButton.disabled = false;
+        }
+      }
+
+      // Schrijf direct wijzigingen naar bestand
+      async function saveDatabaseFile() {
+        if (!fileHandle) {
+          return;
+        }
+        if (!encryptionKey) throw new Error("Set a database password before saving.");
+        const data = await encryptDatabase();
         const blob = new Blob([data], { type: "application/octet-stream" });
         
         writableStream = await fileHandle.createWritable();
         await writableStream.write(blob);
         await writableStream.close();
-        console.log("mycat.pizza saved!");
+        console.log(`${fileHandle.name} saved!`);
+      }
+
+      async function encryptDatabase() {
+        if (!encryptionKey || !encryptionSalt) throw new Error("Set a database password before exporting.");
+        const iv = crypto.getRandomValues(new Uint8Array(encryptionIvLength));
+        const ciphertext = new Uint8Array(await crypto.subtle.encrypt(
+          { name: "AES-GCM", iv },
+          encryptionKey,
+          db.export()
+        ));
+        const output = new Uint8Array(encryptionMagic.length + encryptionSalt.length + iv.length + ciphertext.length);
+        output.set(encryptionMagic, 0);
+        output.set(encryptionSalt, encryptionMagic.length);
+        output.set(iv, encryptionMagic.length + encryptionSalt.length);
+        output.set(ciphertext, encryptionMagic.length + encryptionSalt.length + iv.length);
+        return output;
       }
 
       async function addCollection() {
@@ -130,7 +305,7 @@
         document.getElementById("collectionName").value = "";
         refreshCollections();
         renderCollections();
-        await saveMycatPizza();
+        await saveDatabaseFile();
       }
 
       async function addBookmark() {
@@ -154,7 +329,7 @@
         collectionSelect.selectedIndex = -1;
         refreshBookmarks();
         renderCollections();
-        await saveMycatPizza();
+        await saveDatabaseFile();
       }
 
       async function importBookmarks() { // tekstformaat
@@ -194,7 +369,7 @@
         refreshCollections();
         refreshBookmarks();
         renderCollections();
-        await saveMycatPizza();
+        await saveDatabaseFile();
       }
 
       async function importFromHTML(event) {
@@ -242,14 +417,14 @@
         refreshBookmarks();
         renderCollections();
         alert("✅ HTML bookmarks imported!");
-        await saveMycatPizza();
+        await saveDatabaseFile();
       }
 
       async function deleteBookmark(id) {
         db.run("DELETE FROM bookmarks WHERE bookmark_id = ?;", [id]);
         refreshBookmarks();
         renderCollections();
-        await saveMycatPizza();
+        await saveDatabaseFile();
       }
 
       async function deleteCollection(collectionId) {
@@ -264,34 +439,41 @@
         // UI verversen
         renderCollections();
         refreshBookmarks();
-        await saveMycatPizza();
+        await saveDatabaseFile();
       }
       async function exportDB() {
-        const data = db.export();
-        const blob = new Blob([data], { type: "application/octet-stream" });
-        const a = document.createElement("a");
-        a.href = URL.createObjectURL(blob);
-        a.download = "mycat.pizza";
-        a.click();
-        //saveDbToIndexedDB();
+        try {
+          const data = await encryptDatabase();
+          const blob = new Blob([data], { type: "application/octet-stream" });
+          const a = document.createElement("a");
+          a.href = URL.createObjectURL(blob);
+          a.download = getDatabaseFilename();
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+        } catch (err) {
+          alert(`Could not export database: ${err.message}`);
+        }
       }
 
-      function saveDbToIndexedDB() {
-        const data = db.export(); // Uint8Array
-        const request = indexedDB.open("MyCatPizzaDB", 1);
+      function getDatabaseFilename() {
+        const input = document.getElementById("databaseFilename");
+        const filename = input.value.trim();
+        if (!filename) throw new Error("Enter a database filename.");
+        updateDatabaseFilename(filename);
+        return filename;
+      }
 
-        request.onupgradeneeded = function(event) {
-          const dbIDB = event.target.result;
-          dbIDB.createObjectStore("db", { keyPath: "id" });
-        };
+      function getDatabaseExtension(filename) {
+        const trimmedFilename = filename.trim();
+        const extensionStart = trimmedFilename.lastIndexOf(".");
+        if (extensionStart <= 0 || extensionStart === trimmedFilename.length - 1) return "";
+        return trimmedFilename.slice(extensionStart);
+      }
 
-        request.onsuccess = function(event) {
-          const dbIDB = event.target.result;
-          const tx = dbIDB.transaction("db", "readwrite");
-          const store = tx.objectStore("db");
-          store.put({ id: "main", data });
-          tx.oncomplete = () => console.log("DB saved to IndexedDB!");
-        };
+      function updateDatabaseFilename(filename) {
+        document.getElementById("databaseFilename").value = filename;
+        document.getElementById("databaseFilenameSetup").value = filename;
+        document.getElementById("databaseFile").accept = getDatabaseExtension(filename);
       }
 
       function refreshCollections() {
@@ -367,6 +549,7 @@
           colHeader.style.cursor = "pointer";
           colHeader.style.fontWeight = "bold";
           colHeader.style.marginTop = "1rem";
+          colHeader.style.width = "100%";
           colHeader.innerHTML = `
             <td>${colName}</td>
             <td>
@@ -421,36 +604,75 @@
         stmt.free();
       }
 
-      async function loadDbFromFile() {
+      async function loadDbFromInput(event) {
+        const input = event.currentTarget;
+        const file = input.files[0];
+        input.value = "";
+        if (!file) return;
+
+        fileHandle = null;
         try {
-          // Laat gebruiker een .pizza bestand kiezen
-          [fileHandle] = await window.showOpenFilePicker({
-            types: [
-              {
-                description: 'MyCat Pizza Database',
-                accept: { 'application/octet-stream': ['.pizza'] }
-              }
-            ]
-          });
-
-          // Lees bestand in
-          const file = await fileHandle.getFile();
-          const arrayBuffer = await file.arrayBuffer();
-
-          // Open SQLite DB uit bestand
-          db = new SQL.Database(new Uint8Array(arrayBuffer));
-
-          // Render UI
-          refreshCollections();
-          refreshBookmarks();
-          renderCollections();
-
-          console.log("mycat.pizza loaded!");
-
+          await loadDatabaseFile(file);
         } catch (err) {
-          console.error("❌ Kon mycat.pizza niet openen:", err);
+          if (err.name !== "AbortError") {
+            document.getElementById("encryptionError").textContent = `Could not open database: ${err.message}`;
+            document.getElementById("encryptionGate").hidden = false;
+          }
         }
       }
+
+      async function loadDbFromFile() {
+        if (typeof window.showOpenFilePicker !== "function") {
+          const filename = document.getElementById("databaseFilename").value;
+          document.getElementById("databaseFile").accept = getDatabaseExtension(filename);
+          document.getElementById("databaseFile").click();
+          return;
+        }
+
+        try {
+          const filename = document.getElementById("databaseFilename").value;
+          const extension = getDatabaseExtension(filename);
+          const pickerOptions = extension
+            ? {
+                types: [
+                  {
+                    description: `Bookmark Database (*${extension})`,
+                    accept: { "application/octet-stream": [extension] }
+                  }
+                ]
+              }
+            : {};
+          [fileHandle] = await window.showOpenFilePicker(pickerOptions);
+
+          await loadDatabaseFile(await fileHandle.getFile());
+        } catch (err) {
+          if (err.name !== "AbortError") {
+            document.getElementById("encryptionError").textContent = `Could not open database: ${err.message}`;
+            document.getElementById("encryptionGate").hidden = false;
+          }
+        }
+      }
+
+      async function loadDatabaseFile(file) {
+        await initSql();
+        updateDatabaseFilename(file.name);
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const isEncrypted = bytes.length >= encryptionMagic.length
+          && encryptionMagic.every((value, index) => bytes[index] === value);
+        pendingDatabase = bytes;
+        const saveNotice = fileHandle
+          ? ""
+          : " Changes won't be saved back to the selected file automatically; use Export Database to download an updated copy.";
+        if (isEncrypted) {
+          if (bytes.length <= encryptionMagic.length + encryptionSaltLength + encryptionIvLength) {
+            throw new Error("The encrypted database file is incomplete.");
+          }
+          setEncryptionMode("unlock", `Enter the password used to encrypt this database.${saveNotice}`);
+        } else {
+          setEncryptionMode("setup", `This database is not encrypted. Set a password to encrypt it before use.${saveNotice}`);
+        }
+      }
+
       async function updateBookmarkCollections(bookmarkId) {
         const select = document.querySelector(`select[data-bid='${bookmarkId}']`);
         const selectedCollections = Array.from(select.selectedOptions).map(opt => opt.value);
@@ -465,32 +687,9 @@
 
         refreshBookmarks();
         renderCollections();
-        await saveMycatPizza();
+        await saveDatabaseFile();
       }
 
-      function loadDbFromIndexedDB() {
-        const request = indexedDB.open("MyCatPizzaDB", 1);
-
-        request.onsuccess = function(event) {
-          const dbIDB = event.target.result;
-          const tx = dbIDB.transaction("db", "readonly");
-          const store = tx.objectStore("db");
-          const getRequest = store.get("main");
-
-          getRequest.onsuccess = function() {
-            if (getRequest.result) {
-              const uInt8Array = new Uint8Array(getRequest.result.data);
-              db = new SQL.Database(uInt8Array);
-              refreshCollections();
-              refreshBookmarks();
-              renderCollections();
-              console.log("DB loaded from IndexedDB!");
-            } else {
-              console.log("No existing DB in IndexedDB, starting fresh.");
-            }
-          };
-        };
-      }
       async function openChangeCollectionsModal(bookmarkId, currentCollections) {
         const res = db.exec("SELECT collection_id, name FROM collections ORDER BY name ASC;");
         const allCollections = res[0].values.map(row => ({ id: row[0], name: row[1] })); // Alleen namen
@@ -523,23 +722,22 @@
         }
         refreshBookmarks();
         renderCollections();
-        await saveMycatPizza();
+        await saveDatabaseFile();
 
         // sluit modal
         bootstrap.Modal.getInstance(document.getElementById("changeCollectionsModal")).hide();
       });
 
       window.onbeforeunload = async () => {
-        if (fileHandle) await saveMycatPizza();
+        if (fileHandle) await saveDatabaseFile();
       };
 
-      window.addEventListener("load", async () => {
-        await initSql();
+      window.addEventListener("load", () => {
+        updateDatabaseFilename(document.getElementById("databaseFilename").value);
+        initSql().catch(err => {
+          document.getElementById("encryptionError").textContent = `Could not initialize the database engine: ${err.message}`;
+        });
       });
-      
-     // if (initDbByDefault) {
-        //loadDbFromIndexedDB();
-      //}
     </script>
   </body>
 </html>
