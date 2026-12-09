@@ -67,6 +67,9 @@
     <label for="databaseFilename">Database filename (including extension)</label>
     <input type="text" id="databaseFilename" placeholder="bookmarks.db" autocomplete="off" oninput="updateDatabaseFilename(this.value)">
     <button onclick="exportDB()">Export Database</button>
+
+    <h2>Export Bookmarks as HTML</h2>
+    <button onclick="exportBookmarksHTML()">Export Bookmarks as HTML</button>
     
     <h2>Bookmarks</h2>
     <table class="table table-bordered align-middle">
@@ -452,6 +455,76 @@
           setTimeout(() => URL.revokeObjectURL(a.href), 1000);
         } catch (err) {
           alert(`Could not export database: ${err.message}`);
+        }
+      }
+
+      function escapeHTML(value) {
+        return String(value).replace(/[&<>"']/g, character => ({
+          "&": "&amp;",
+          "<": "&lt;",
+          ">": "&gt;",
+          '"': "&quot;",
+          "'": "&#39;"
+        })[character]);
+      }
+
+      function exportBookmarksHTML() {
+        try {
+          const collections = new Map();
+          const collectionStmt = db.prepare(`SELECT c.name, b.title, b.url, b.favicon_url
+            FROM collections c
+            LEFT JOIN bookmark_collections bc ON c.collection_id = bc.collection_id
+            LEFT JOIN bookmarks b ON bc.bookmark_id = b.bookmark_id
+            ORDER BY c.name ASC, b.title COLLATE NOCASE ASC;`);
+          while (collectionStmt.step()) {
+            const [name, title, url, favicon] = collectionStmt.get();
+            if (!collections.has(name)) collections.set(name, []);
+            if (title !== null) collections.get(name).push({ title, url, favicon });
+          }
+          collectionStmt.free();
+
+          const unassignedStmt = db.prepare(`SELECT title, url, favicon_url
+            FROM bookmarks b
+            WHERE NOT EXISTS (
+              SELECT 1 FROM bookmark_collections bc WHERE bc.bookmark_id = b.bookmark_id
+            )
+            ORDER BY title COLLATE NOCASE ASC;`);
+          const unassigned = [];
+          while (unassignedStmt.step()) {
+            const [title, url, favicon] = unassignedStmt.get();
+            unassigned.push({ title, url, favicon });
+          }
+          unassignedStmt.free();
+          if (unassigned.length) {
+            let unassignedName = "Unsorted";
+            let suffix = 1;
+            while (collections.has(unassignedName)) {
+              suffix++;
+              unassignedName = `Unsorted (no collection ${suffix})`;
+            }
+            collections.set(unassignedName, unassigned);
+          }
+
+          const folderHTML = Array.from(collections, ([name, bookmarks]) =>
+            `<DT><H3>${escapeHTML(name)}</H3>\n<DL><p>\n${bookmarks.map(bookmark =>
+              `<DT><A HREF="${escapeHTML(bookmark.url)}"${bookmark.favicon ? ` ICON="${escapeHTML(bookmark.favicon)}"` : ""}>${escapeHTML(bookmark.title)}</A>`
+            ).join("\n")}\n</DL><p>`
+          ).join("\n");
+          const html = `<!DOCTYPE NETSCAPE-Bookmark-file-1>
+<META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">
+<TITLE>Bookmarks</TITLE>
+<H1>Bookmarks</H1>
+<DL><p>
+${folderHTML}
+</DL><p>`;
+          const blob = new Blob([html], { type: "text/html;charset=utf-8" });
+          const link = document.createElement("a");
+          link.href = URL.createObjectURL(blob);
+          link.download = "bookmarks.html";
+          link.click();
+          setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+        } catch (err) {
+          alert(`Could not export bookmarks: ${err.message}`);
         }
       }
 
