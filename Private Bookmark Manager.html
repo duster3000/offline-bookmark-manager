@@ -27,7 +27,7 @@
     <div id="encryptionGate" role="dialog" aria-modal="true" aria-labelledby="encryptionTitle">
       <section>
         <h2 id="encryptionTitle">Open a database</h2>
-        <p id="encryptionMessage">Choose a database file to continue. Password options will appear only when needed.</p>
+        <p id="encryptionMessage">Create a new database or choose an existing database file.</p>
         <div id="passwordEntry" hidden>
           <label for="encryptionPassword">Password</label>
           <input type="password" id="encryptionPassword" autocomplete="new-password">
@@ -40,6 +40,7 @@
         <input type="text" id="databaseFilenameSetup" placeholder="bookmarks.db" autocomplete="off" oninput="updateDatabaseFilename(this.value)">
         <p id="encryptionError" role="alert"></p>
         <button id="encryptionSubmit" onclick="submitEncryptionPassword()" hidden>Set password</button>
+        <button id="createDatabaseButton" onclick="createNewDatabase()">Create new database</button>
         <button id="openDatabaseButton" onclick="loadDbFromFile()">Open database</button>
       </section>
     </div>
@@ -168,6 +169,7 @@
         document.getElementById("encryptionPassword").autocomplete = isSetup ? "new-password" : "current-password";
         document.getElementById("encryptionSubmit").textContent = isSetup ? "Set password" : "Unlock";
         document.getElementById("encryptionSubmit").hidden = false;
+        document.getElementById("createDatabaseButton").hidden = true;
         document.getElementById("openDatabaseButton").hidden = true;
         document.getElementById("encryptionError").textContent = "";
         document.getElementById("encryptionGate").hidden = false;
@@ -185,6 +187,13 @@
         refreshCollections();
         refreshBookmarks();
         renderCollections();
+      }
+
+      function createNewDatabase() {
+        pendingDatabase = null;
+        fileHandle = null;
+        writableStream = null;
+        setEncryptionMode("setup", "Choose a password of at least 12 characters. This creates a new encrypted database.");
       }
 
       async function deriveEncryptionKey(password, salt) {
